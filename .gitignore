@@ -1,0 +1,10 @@
+node_modules
+.next
+out
+public/cesium
+.env
+.env.local
+*.log
+.DS_Store
+next-env.d.ts
+.vercel
