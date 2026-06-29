@@ -50,6 +50,7 @@ lib/
     registry.ts        # assembles all layers -> tools + dispatch
     core.ts            # geocode, weather, air quality, satellite
     motion.ts          # flights, ships, traffic
+    space.ts           # satellites overhead, track a satellite/station
     earth.ts           # vegetation/NDVI, earthquakes, disasters, wildfires, construction
     change.ts          # historical before/after comparison
   providers/           # low-level API clients (weather, air, geocode, GIBS)
@@ -65,6 +66,9 @@ lib/
 | Satellite true-colour | NASA GIBS / MODIS | — |
 | Vegetation / crop health (NDVI) | NASA GIBS / MODIS | — |
 | Live flights overhead | OpenSky Network | — |
+| Satellites overhead / track a satellite | CelesTrak (SGP4) | — |
+| Space stations (ISS, Tiangong) | CelesTrak (SGP4) | — |
+| Visitor-location ring | IP geolocation (ipwho.is) | — |
 | Earthquakes | USGS | — |
 | Disasters & floods | NASA EONET | — |
 | Wildfires | NASA EONET (+ FIRMS hotspots) | optional |

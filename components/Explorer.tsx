@@ -1,7 +1,7 @@
 "use client";
 
 import dynamic from "next/dynamic";
-import { useState } from "react";
+import { useEffect, useState } from "react";
 
 import { DataCards } from "@/components/DataCards";
 import { FormattedAnswer } from "@/components/FormattedAnswer";
@@ -23,17 +23,19 @@ const GlobeCanvas = dynamic(
 );
 
 const EXAMPLES = [
+  "Is it safe to fly cargo from Dubai to Mumbai right now?",
   "Planes over London Heathrow right now",
+  "How congested is the airspace over Frankfurt?",
   "Earthquakes near Tokyo this week",
-  "Wildfires near Athens",
-  "Crop health around Fresno, California",
   "Floods or disasters near Jakarta",
   "How the Aral Sea changed since 2001",
 ];
 
 const LEGEND = [
   { kind: "flights", label: "Flights", color: "#22d3ee" },
+  { kind: "route", label: "Routes", color: "#38bdf8" },
   { kind: "ships", label: "Ships", color: "#60a5fa" },
+  { kind: "satellite", label: "Satellites", color: "#cbd5e1" },
   { kind: "earthquake", label: "Quakes", color: "#fb923c" },
   { kind: "wildfire", label: "Wildfires", color: "#ef4444" },
   { kind: "disaster", label: "Disasters", color: "#fbbf24" },
@@ -46,17 +48,37 @@ type Status = "idle" | "loading" | "done" | "error";
 const LIVE_LAYERS: { key: keyof LiveLayers; label: string; color: string }[] = [
   { key: "planes", label: "Planes", color: "#22d3ee" },
   { key: "satellites", label: "Satellites", color: "#cbd5e1" },
+  { key: "stations", label: "Space stations", color: "#facc15" },
 ];
 
-export function Explorer() {
-  const [question, setQuestion] = useState("");
-  const [status, setStatus] = useState<Status>("idle");
-  const [result, setResult] = useState<AskResult | null>(null);
+export function Explorer({ initialResult }: { initialResult?: AskResult } = {}) {
+  const [question, setQuestion] = useState(initialResult?.question ?? "");
+  const [status, setStatus] = useState<Status>(initialResult ? "done" : "idle");
+  const [result, setResult] = useState<AskResult | null>(initialResult ?? null);
   const [error, setError] = useState<string | null>(null);
   const [nonce, setNonce] = useState(0);
   const [panelOpen, setPanelOpen] = useState(true);
   const [settingsOpen, setSettingsOpen] = useState(false);
-  const [layers, setLayers] = useState<LiveLayers>({ planes: true, satellites: true });
+  const [layers, setLayers] = useState<LiveLayers>({ planes: true, satellites: true, stations: true });
+  const [copied, setCopied] = useState(false);
+
+  // When opened from a shared /r/<id> link, fly the globe to the saved answer
+  // once the canvas has mounted.
+  useEffect(() => {
+    if (initialResult) setNonce((k) => k + 1);
+  }, [initialResult]);
+
+  async function copyShareLink() {
+    if (!result?.id) return;
+    const url = `${window.location.origin}/r/${result.id}`;
+    try {
+      await navigator.clipboard.writeText(url);
+    } catch {
+      /* clipboard may be blocked; the link is still in the address bar on /r */
+    }
+    setCopied(true);
+    setTimeout(() => setCopied(false), 1800);
+  }
 
   async function ask(q: string) {
     const trimmed = q.trim();
@@ -222,13 +244,28 @@ export function Explorer() {
                 <p className="mt-0.5 text-xs text-slate-500">📍 {result.focus.label}</p>
               )}
             </div>
-            <button
-              onClick={() => setPanelOpen(false)}
-              className="rounded-md px-2 text-slate-500 transition hover:text-slate-200"
-              aria-label="Collapse answer"
-            >
-              ✕
-            </button>
+            <div className="flex items-center gap-1">
+              {result.id && (
+                <button
+                  onClick={copyShareLink}
+                  className={`rounded-lg border px-2.5 py-1 text-xs transition ${
+                    copied
+                      ? "border-accent/50 text-accent"
+                      : "border-ink-line text-slate-300 hover:border-accent/40 hover:text-slate-100"
+                  }`}
+                  aria-label="Copy shareable link"
+                >
+                  {copied ? "✓ Copied" : "↗ Share"}
+                </button>
+              )}
+              <button
+                onClick={() => setPanelOpen(false)}
+                className="rounded-md px-2 text-slate-500 transition hover:text-slate-200"
+                aria-label="Collapse answer"
+              >
+                ✕
+              </button>
+            </div>
           </div>
 
           <div className="min-h-0 flex-1 overflow-y-auto p-4">

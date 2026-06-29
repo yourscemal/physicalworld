@@ -1,7 +1,8 @@
 import { fetchJSON } from "@/lib/http";
 import { haversineKm, distanceLabel } from "@/lib/geo";
 import { fetchOpenSkyStates } from "@/lib/providers/opensky";
-import type { CardItem, DataCard, MapFeature, Tone } from "@/lib/types";
+import { getVesselsNear } from "@/lib/providers/ais";
+import type { CardItem, DataCard, MapFeature, Metric, Tone } from "@/lib/types";
 
 import { POINT_SCHEMA, n, s, type Layer } from "./types";
 
@@ -203,12 +204,6 @@ const trackFlightLayer: Layer = {
 
 // ------------------------------------------------------------------ ships ---
 
-interface AisMessage {
-  MetaData?: { ShipName?: string; latitude?: number; longitude?: number; MMSI?: number };
-  Message?: { PositionReport?: { Sog?: number; Cog?: number; TrueHeading?: number } };
-  MessageType?: string;
-}
-
 const shipsLayer: Layer = {
   tool: {
     name: "get_ships",
@@ -231,12 +226,12 @@ const shipsLayer: Layer = {
     }
 
     try {
-      const ships = await collectAisPositions(lat, lon, key);
+      const ships = await getVesselsNear(lat, lon, key);
       if (ships.length === 0) {
         return {
           source: "AISStream",
           result: { count: 0, note: "No vessels reported in this area in the sampling window." },
-          card: { kind: "ships", title: "No vessels detected", note: "No AIS position reports in the sampled window (~4 s)." },
+          card: { kind: "ships", title: "No vessels detected", note: "No AIS position reports in the sampled window." },
         };
       }
       const items: CardItem[] = ships.slice(0, 6).map((shp) => ({
@@ -276,66 +271,106 @@ const shipsLayer: Layer = {
   },
 };
 
-/** Open an AISStream websocket and collect bbox position reports for a few seconds. */
-function collectAisPositions(
-  lat: number,
-  lon: number,
-  apiKey: string,
-): Promise<
-  { name: string; sog: number | null; cog: number | null; distKm: number; lat: number; lon: number }[]
-> {
-  return new Promise((resolve, reject) => {
-    const d = 0.4;
-    const found = new Map<
-      string,
-      { name: string; sog: number | null; cog: number | null; distKm: number; lat: number; lon: number }
-    >();
-    // Node 22+/24 exposes a global WebSocket.
-    const ws = new WebSocket("wss://stream.aisstream.io/v0/stream");
+// --------------------------------------------------------------- airspace ---
 
-    const done = () => {
-      try {
-        ws.close();
-      } catch {
-        /* noop */
-      }
-      resolve([...found.values()].sort((a, b) => a.distKm - b.distKm));
+const airspaceLayer: Layer = {
+  tool: {
+    name: "get_airspace",
+    description:
+      "Assess how busy the airspace is over a location or route waypoint — live aircraft density and congestion level from ADS-B, over a wide (~330 km) box. Use for 'how congested is the airspace', flight congestion along a route, or as one input to 'is it safe/clear to fly X to Y'. This measures live traffic density, not regulatory restrictions or NOTAMs. Optional radius_km (default 165).",
+    input_schema: {
+      type: "object",
+      properties: {
+        latitude: { type: "number" },
+        longitude: { type: "number" },
+        radius_km: { type: "number", description: "Half-box size in km (default 165)." },
+      },
+      required: ["latitude", "longitude"],
+    },
+  },
+  async execute(input) {
+    const lat = n(input, "latitude");
+    const lon = n(input, "longitude");
+    const radiusKm = Number(input.radius_km) > 0 ? Number(input.radius_km) : 165;
+    const d = Math.min(3, Math.max(0.5, radiusKm / 111)); // km -> degrees, clamped
+
+    let states;
+    try {
+      states = await fetchOpenSkyStates({
+        lamin: lat - d,
+        lamax: lat + d,
+        lomin: lon - d,
+        lomax: lon + d,
+      });
+    } catch {
+      return {
+        source: "OpenSky Network",
+        result: {
+          error: "OpenSky live feed is unavailable or rate-limited right now (anonymous access is throttled).",
+        },
+      };
+    }
+
+    const airborne = states.filter((f) => !f.onGround && f.lat != null && f.lon != null);
+    const count = airborne.length;
+    // Aircraft per 10,000 km² — a comparable density regardless of box size.
+    const areaKm2 = (2 * d * 111) ** 2;
+    const density = (count / areaKm2) * 10_000;
+
+    const level =
+      count === 0 ? "Clear" : density < 2 ? "Light" : density < 6 ? "Moderate" : density < 12 ? "Busy" : "Congested";
+    const tone: Tone =
+      count === 0 ? "good" : density < 2 ? "good" : density < 6 ? "moderate" : density < 12 ? "warn" : "bad";
+
+    // A few representative high climbers/descenders give the corridor texture.
+    const sample = airborne
+      .map((f) => ({ ...f, distKm: haversineKm(lat, lon, f.lat as number, f.lon as number) }))
+      .sort((a, b) => a.distKm - b.distKm)
+      .slice(0, 5);
+
+    const metrics: Metric[] = [
+      { label: "Congestion", value: level, tone },
+      { label: "Aircraft", value: String(count) },
+      { label: "Density", value: `${density.toFixed(1)} /10⁴km²`, hint: "airborne aircraft per 10,000 km²" },
+    ];
+
+    const features: MapFeature[] = [
+      {
+        type: "point",
+        id: "airspace",
+        kind: "airspace",
+        lat,
+        lon,
+        label: `Airspace — ${level}`,
+        description: `${count} aircraft airborne in a ~${Math.round(2 * d * 111)} km box · ${density.toFixed(1)} /10⁴km²`,
+        tone,
+      },
+    ];
+
+    return {
+      source: "OpenSky Network",
+      features,
+      result: {
+        congestion: level,
+        aircraft_count: count,
+        density_per_10000_km2: Math.round(density * 10) / 10,
+        box_km: Math.round(2 * d * 111),
+        nearest: sample.map((f) => ({
+          callsign: f.callsign === "—" ? "(no callsign)" : f.callsign,
+          altitude_m: f.altM,
+          ground_speed_kmh: f.speedMs != null ? Math.round(f.speedMs * 3.6) : null,
+        })),
+        note: "Live traffic density only — not airspace restrictions, NOTAMs or weather.",
+      },
+      card: {
+        kind: "airspace",
+        title: `Airspace — ${level}`,
+        subtitle: `Live ADS-B · ~${Math.round(2 * d * 111)} km box`,
+        metrics,
+      },
     };
-    const timer = setTimeout(done, 4000);
-
-    ws.addEventListener("open", () => {
-      ws.send(
-        JSON.stringify({
-          APIKey: apiKey,
-          BoundingBoxes: [[[lat - d, lon - d], [lat + d, lon + d]]],
-          FilterMessageTypes: ["PositionReport"],
-        }),
-      );
-    });
-    ws.addEventListener("message", (ev: MessageEvent) => {
-      try {
-        const msg = JSON.parse(String(ev.data)) as AisMessage;
-        const meta = msg.MetaData;
-        if (!meta?.latitude || !meta.longitude) return;
-        const id = String(meta.MMSI ?? meta.ShipName);
-        found.set(id, {
-          name: (meta.ShipName ?? "Unknown vessel").trim(),
-          sog: msg.Message?.PositionReport?.Sog ?? null,
-          cog: msg.Message?.PositionReport?.Cog ?? null,
-          distKm: haversineKm(lat, lon, meta.latitude, meta.longitude),
-          lat: meta.latitude,
-          lon: meta.longitude,
-        });
-      } catch {
-        /* ignore malformed frames */
-      }
-    });
-    ws.addEventListener("error", () => {
-      clearTimeout(timer);
-      reject(new Error("websocket connection failed"));
-    });
-  });
-}
+  },
+};
 
 // ---------------------------------------------------------------- traffic ---
 
@@ -425,6 +460,7 @@ const trafficLayer: Layer = {
 export const motionLayers: Layer[] = [
   flightsLayer,
   trackFlightLayer,
+  airspaceLayer,
   shipsLayer,
   trafficLayer,
 ];

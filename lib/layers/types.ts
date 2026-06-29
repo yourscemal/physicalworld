@@ -4,7 +4,10 @@ import type { DataCard, GeoLocation, MapFeature, MapFocus } from "@/lib/types";
 
 /** Mutable state threaded through a single agent run. */
 export interface RunState {
+  /** Primary anchor — the first place resolved (drives the default camera focus). */
   location: GeoLocation | null;
+  /** Every place resolved this run, in order, for cross-location/route answers. */
+  locations: GeoLocation[];
 }
 
 export interface ToolOutcome {

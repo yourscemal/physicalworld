@@ -26,6 +26,7 @@ export type CardKind =
   | "air"
   | "satellite"
   | "flights"
+  | "airspace"
   | "ships"
   | "traffic"
   | "vegetation"
@@ -34,6 +35,7 @@ export type CardKind =
   | "wildfire"
   | "construction"
   | "compare"
+  | "route"
   | "insight";
 
 export type Tone = "good" | "moderate" | "warn" | "bad" | "neutral";
@@ -113,7 +115,18 @@ export interface MapOverlay {
   label: string;
 }
 
-export type MapFeature = MapPoint | MapOverlay;
+/** A poly-line drawn on the globe — e.g. a great-circle route between places. */
+export interface MapLine {
+  type: "line";
+  id: string;
+  kind: CardKind;
+  /** Ordered [lon, lat] vertices the globe connects (clamped to the surface). */
+  path: [number, number][];
+  label: string;
+  tone?: Tone;
+}
+
+export type MapFeature = MapPoint | MapOverlay | MapLine;
 
 /** Where the camera should fly when an answer comes back. */
 export interface MapFocus {
@@ -124,8 +137,12 @@ export interface MapFocus {
 
 /** What the /api/ask endpoint returns to the client. */
 export interface AskResult {
+  /** Stable id for the persisted run, used to build a shareable /r/<id> link. */
+  id?: string;
   question: string;
   location: GeoLocation | null;
+  /** Every place anchored during the run (≥2 for cross-location/route answers). */
+  locations?: GeoLocation[];
   /** Claude's synthesized natural-language answer (markdown-ish plain text). */
   answer: string;
   cards: DataCard[];

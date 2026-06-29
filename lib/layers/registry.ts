@@ -1,7 +1,9 @@
 import type Anthropic from "@anthropic-ai/sdk";
 
 import { coreLayers } from "./core";
+import { routeLayers } from "./route";
 import { motionLayers } from "./motion";
+import { spaceLayers } from "./space";
 import { earthLayers } from "./earth";
 import { changeLayers } from "./change";
 import type { Layer } from "./types";
@@ -12,7 +14,9 @@ import type { Layer } from "./types";
  */
 export const LAYERS: Layer[] = [
   ...coreLayers, // geocode, weather, air, satellite
-  ...motionLayers, // flights, ships, traffic
+  ...routeLayers, // plan_route — anchors two places for cross-route answers
+  ...motionLayers, // flights, airspace, ships, traffic
+  ...spaceLayers, // satellites overhead, track a specific satellite/station
   ...earthLayers, // vegetation, earthquakes, disasters, wildfires, construction
   ...changeLayers, // historical comparison
 ];

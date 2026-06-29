@@ -2,6 +2,7 @@ import { NextResponse } from "next/server";
 import { z } from "zod";
 
 import { runAgent } from "@/lib/agent";
+import { saveRun } from "@/lib/store";
 import type { AskResult } from "@/lib/types";
 
 export const runtime = "nodejs";
@@ -38,6 +39,7 @@ export async function POST(req: Request) {
     const result: AskResult = {
       question: parsed.question,
       location: run.location,
+      locations: run.locations,
       answer: run.answer,
       cards: run.cards,
       features: run.features,
@@ -45,6 +47,8 @@ export async function POST(req: Request) {
       sources: run.sources,
       observedAt: new Date().toISOString(),
     };
+    // Persist so the answer has a shareable permalink; embed the id in the reply.
+    result.id = await saveRun(result);
     return NextResponse.json(result);
   } catch (err) {
     console.error("[/api/ask] failed:", err);

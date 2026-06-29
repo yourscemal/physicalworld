@@ -19,6 +19,7 @@ const KIND_COLOR: Record<string, Cesium.Color> = {
   place: Cesium.Color.fromCssColorString("#4ade80"),
   flights: Cesium.Color.fromCssColorString("#22d3ee"),
   ships: Cesium.Color.fromCssColorString("#60a5fa"),
+  satellite: Cesium.Color.fromCssColorString("#cbd5e1"),
   earthquake: Cesium.Color.fromCssColorString("#fb923c"),
   wildfire: Cesium.Color.fromCssColorString("#ef4444"),
   disaster: Cesium.Color.fromCssColorString("#fbbf24"),
@@ -142,6 +143,193 @@ async function loadLiveSatellites(
   }
 }
 
+// A larger space-station glyph: central truss + two big solar wings, so the
+// crewed stations read as stations rather than ordinary satellite dots.
+const STATION_ICON =
+  "data:image/svg+xml;utf8," +
+  encodeURIComponent(
+    `<svg xmlns="http://www.w3.org/2000/svg" width="40" height="40" viewBox="0 0 40 40">
+      <g stroke="#e2e8f0" stroke-width="1.2" stroke-linejoin="round">
+        <rect x="1.5" y="13" width="11" height="14" rx="1" fill="#38bdf8"/>
+        <rect x="27.5" y="13" width="11" height="14" rx="1" fill="#38bdf8"/>
+        <line x1="12.5" y1="20" x2="16" y2="20"/>
+        <line x1="24" y1="20" x2="27.5" y2="20"/>
+        <rect x="16" y="15.5" width="8" height="9" rx="1.5" fill="#f1f5f9"/>
+        <line x1="20" y1="15.5" x2="20" y2="9"/>
+        <line x1="20" y1="24.5" x2="20" y2="31"/>
+      </g>
+      <circle cx="20" cy="7.5" r="2.2" fill="#facc15"/>
+    </svg>`,
+  );
+
+/**
+ * Plot every crewed space station currently in orbit (ISS, Tiangong) from live
+ * CelesTrak elements, animated at its true position via SGP4. Kept in its own
+ * data source with an always-on label so it survives the per-answer entity
+ * clear and stays recognisable from any zoom.
+ */
+async function loadSpaceStations(
+  viewer: Cesium.Viewer,
+  onReady: (source: Cesium.CustomDataSource) => void,
+  getVisible: () => boolean,
+) {
+  let stations: { name: string; label: string; operator: string; line1: string; line2: string }[] = [];
+  try {
+    const res = await fetch("/api/space-stations");
+    stations = (await res.json()).stations ?? [];
+  } catch {
+    return; // Stations are a bonus layer; the globe works without them.
+  }
+  if (viewer.isDestroyed() || stations.length === 0) return;
+
+  const source = new Cesium.CustomDataSource("space-stations");
+  viewer.dataSources.add(source);
+  source.show = getVisible();
+  onReady(source);
+
+  for (const st of stations) {
+    let satrec: satellite.SatRec;
+    try {
+      satrec = satellite.twoline2satrec(st.line1, st.line2);
+    } catch {
+      continue;
+    }
+
+    let cacheAt = 0;
+    let cached: Cesium.Cartesian3 | undefined;
+    const positionOf = () => {
+      const ms = Date.now();
+      if (cached && ms - cacheAt < 100) return cached;
+      cacheAt = ms;
+      const now = new Date();
+      const pv = satellite.propagate(satrec, now);
+      const eci = pv?.position;
+      if (!eci || typeof eci === "boolean") return cached;
+      const ecf = satellite.eciToEcf(eci, satellite.gstime(now));
+      cached = new Cesium.Cartesian3(ecf.x * 1000, ecf.y * 1000, ecf.z * 1000);
+      return cached;
+    };
+
+    source.entities.add({
+      name: st.label,
+      description: `<p><strong>${st.label}</strong></p><p>${st.operator}</p><p>Live position propagated from CelesTrak TLE via SGP4.</p>`,
+      position: new Cesium.CallbackPositionProperty(positionOf, false),
+      billboard: {
+        image: STATION_ICON,
+        width: 40,
+        height: 40,
+        scaleByDistance: new Cesium.NearFarScalar(1.0e6, 1.7, 6.0e7, 0.7),
+      },
+      label: {
+        text: st.label.split(" — ")[0],
+        font: "600 13px Inter, sans-serif",
+        fillColor: Cesium.Color.WHITE,
+        showBackground: true,
+        backgroundColor: Cesium.Color.fromCssColorString("#0a0e14").withAlpha(0.75),
+        backgroundPadding: new Cesium.Cartesian2(6, 3),
+        pixelOffset: new Cesium.Cartesian2(0, -26),
+        scaleByDistance: new Cesium.NearFarScalar(1.0e6, 1.0, 6.0e7, 0.6),
+      },
+    });
+  }
+}
+
+/**
+ * Detect the visitor's region from their IP and ring it on the globe: a steady
+ * glow circle plus an expanding pulse, then ease the camera over to look at it.
+ * Own data source, added once on load — never cleared by per-answer updates.
+ */
+async function loadHomeRing(viewer: Cesium.Viewer, shouldFly: boolean) {
+  let geo: { latitude?: number; longitude?: number; country?: string; city?: string } | null = null;
+  try {
+    geo = await (await fetch("/api/whereami")).json();
+  } catch {
+    return; // No location is fine — the globe just keeps its default view.
+  }
+  if (viewer.isDestroyed() || !geo || geo.latitude == null || geo.longitude == null) return;
+
+  const { latitude: lat, longitude: lon } = geo;
+  const place = [geo.city, geo.country].filter(Boolean).join(", ");
+  const accent = Cesium.Color.fromCssColorString("#38bdf8");
+
+  const source = new Cesium.CustomDataSource("home-ring");
+  viewer.dataSources.add(source);
+
+  // Build a circle of [lon,lat] points around the location at a given radius.
+  const circle = (radiusKm: number): number[] => {
+    const pts: number[] = [];
+    for (let b = 0; b <= 360; b += 6) {
+      const p = destinationPoint(lat, lon, b, radiusKm);
+      pts.push(p.lon, p.lat);
+    }
+    return pts;
+  };
+
+  // Steady glow ring marking the area.
+  source.entities.add({
+    name: place || "You are here",
+    polyline: {
+      positions: Cesium.Cartesian3.fromDegreesArray(circle(550)),
+      width: 3,
+      material: new Cesium.PolylineGlowMaterialProperty({
+        glowPower: 0.3,
+        color: accent.withAlpha(0.9),
+      }),
+      clampToGround: true,
+    },
+  });
+
+  // Expanding, fading pulse ring (loops every ~3.5s).
+  const PERIOD = 3500;
+  const start = Date.now();
+  const phase = () => ((Date.now() - start) % PERIOD) / PERIOD; // 0 → 1
+  source.entities.add({
+    polyline: {
+      positions: new Cesium.CallbackProperty(
+        () => Cesium.Cartesian3.fromDegreesArray(circle(120 + phase() * 900)),
+        false,
+      ),
+      width: 2,
+      material: new Cesium.PolylineGlowMaterialProperty({
+        glowPower: 0.25,
+        color: new Cesium.CallbackProperty(
+          () => accent.withAlpha(0.7 * (1 - phase())),
+          false,
+        ) as unknown as Cesium.Color,
+      }),
+      // Not ground-clamped: the positions change every frame, and re-batching a
+      // ground polyline that often is costly. At height 0 it hugs the surface.
+      clampToGround: false,
+    },
+  });
+
+  // Centre label for the detected region.
+  if (place) {
+    source.entities.add({
+      position: Cesium.Cartesian3.fromDegrees(lon, lat),
+      label: {
+        text: place,
+        font: "600 13px Inter, sans-serif",
+        fillColor: Cesium.Color.WHITE,
+        showBackground: true,
+        backgroundColor: Cesium.Color.fromCssColorString("#0a0e14").withAlpha(0.7),
+        backgroundPadding: new Cesium.Cartesian2(7, 4),
+        pixelOffset: new Cesium.Cartesian2(0, -10),
+        scaleByDistance: new Cesium.NearFarScalar(5.0e5, 1.0, 1.2e7, 0.0),
+      },
+    });
+  }
+
+  // Ease the camera over to frame the visitor's region, unless an answer is
+  // already driving the camera (e.g. a shared /r/<id> link).
+  if (shouldFly) {
+    viewer.camera.flyTo({
+      destination: Cesium.Cartesian3.fromDegrees(lon, lat, 7_000_000),
+      duration: 3.0,
+    });
+  }
+}
+
 interface LiveFlight {
   callsign: string;
   lat: number;
@@ -193,6 +381,9 @@ function startLivePlanes(
   };
 
   const refresh = async () => {
+    // Don't poll a backgrounded tab — it just burns the OpenSky budget for a
+    // view nobody is looking at.
+    if (typeof document !== "undefined" && document.hidden) return;
     const bbox = viewBbox();
     const qs = bbox ? "?" + new URLSearchParams(bbox).toString() : "";
     let flights: LiveFlight[] = [];
@@ -234,28 +425,42 @@ function startLivePlanes(
     }
   };
 
-  // Reload for the new area shortly after the camera settles, and keep the
-  // current view fresh on a realtime cadence in between.
+  // Reload for the new area once the camera settles, and keep the current view
+  // fresh on a gentle cadence in between. The server coalesces/caches these, so
+  // a longer interval plus a slower settle debounce keeps OpenSky usage low
+  // without the globe feeling stale.
   let moveTimer: ReturnType<typeof setTimeout> | undefined;
   const onMoveEnd = () => {
     clearTimeout(moveTimer);
-    moveTimer = setTimeout(refresh, 400);
+    moveTimer = setTimeout(refresh, 800);
   };
   viewer.camera.moveEnd.addEventListener(onMoveEnd);
 
+  // Catch up immediately when the user returns to a previously-hidden tab.
+  const onVisible = () => {
+    if (!document.hidden) void refresh();
+  };
+  if (typeof document !== "undefined") {
+    document.addEventListener("visibilitychange", onVisible);
+  }
+
   void refresh();
-  const timer = setInterval(refresh, 15_000);
+  const timer = setInterval(refresh, 30_000);
 
   return () => {
     clearInterval(timer);
     clearTimeout(moveTimer);
     viewer.camera.moveEnd.removeEventListener(onMoveEnd);
+    if (typeof document !== "undefined") {
+      document.removeEventListener("visibilitychange", onVisible);
+    }
   };
 }
 
 export interface LiveLayers {
   planes: boolean;
   satellites: boolean;
+  stations: boolean;
 }
 
 export function GlobeCanvas({
@@ -273,12 +478,15 @@ export function GlobeCanvas({
   const viewerRef = useRef<Cesium.Viewer | null>(null);
   const satSourceRef = useRef<Cesium.CustomDataSource | null>(null);
   const planeSourceRef = useRef<Cesium.CustomDataSource | null>(null);
+  const stationSourceRef = useRef<Cesium.CustomDataSource | null>(null);
 
   // Keep the latest toggle values readable from the once-only viewer effect.
   const planesOnRef = useRef(layers.planes);
   const satsOnRef = useRef(layers.satellites);
+  const stationsOnRef = useRef(layers.stations);
   planesOnRef.current = layers.planes;
   satsOnRef.current = layers.satellites;
+  stationsOnRef.current = layers.stations;
 
   // Callsigns of flights already pinned as search results — the ambient plane
   // layer skips these so a tracked flight isn't also drawn (and drifting) as a
@@ -387,6 +595,17 @@ export function GlobeCanvas({
       () => satsOnRef.current,
     );
 
+    // Every crewed space station currently in orbit (ISS, Tiangong), labelled.
+    void loadSpaceStations(
+      viewer,
+      (s) => (stationSourceRef.current = s),
+      () => stationsOnRef.current,
+    );
+
+    // Detect the visitor's region and ring it; only steer the camera there when
+    // no answer is already in play (a shared /r link arrives with features).
+    void loadHomeRing(viewer, features.length === 0);
+
     // Always-on live aircraft from OpenSky's global ADS-B feed.
     const stopPlanes = startLivePlanes(
       viewer,
@@ -403,6 +622,8 @@ export function GlobeCanvas({
       viewer.destroy();
       viewerRef.current = null;
     };
+    // Mount-once: reads the initial `features` only to decide the home fly-to.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
 
   // Toggle live layers on/off without rebuilding them.
@@ -412,6 +633,9 @@ export function GlobeCanvas({
   useEffect(() => {
     if (planeSourceRef.current) planeSourceRef.current.show = layers.planes;
   }, [layers.planes]);
+  useEffect(() => {
+    if (stationSourceRef.current) stationSourceRef.current.show = layers.stations;
+  }, [layers.stations]);
 
   // When a new answer pins flights, drop any ambient plane with the same
   // callsign right away so the duplicate disappears without waiting for the
@@ -446,6 +670,25 @@ export function GlobeCanvas({
     };
 
     for (const f of features) {
+      if (f.type === "line") {
+        const positions = Cesium.Cartesian3.fromDegreesArray(
+          f.path.flat(),
+        );
+        viewer.entities.add({
+          id: uniqueId(f.id),
+          name: f.label,
+          polyline: {
+            positions,
+            width: 3,
+            material: new Cesium.PolylineGlowMaterialProperty({
+              glowPower: 0.25,
+              color: Cesium.Color.fromCssColorString("#38bdf8").withAlpha(0.9),
+            }),
+            clampToGround: false,
+          },
+        });
+        continue;
+      }
       if (f.type === "overlay") {
         viewer.entities.add({
           id: uniqueId(f.id),

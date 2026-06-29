@@ -23,6 +23,7 @@ const KIND_ICON: Record<DataCard["kind"], string> = {
   air: "🫁",
   satellite: "🛰",
   flights: "✈️",
+  airspace: "🛫",
   ships: "🚢",
   traffic: "🚦",
   vegetation: "🌱",
@@ -31,6 +32,7 @@ const KIND_ICON: Record<DataCard["kind"], string> = {
   wildfire: "🔥",
   construction: "🏗",
   compare: "🕰",
+  route: "🧭",
   insight: "✦",
 };
 

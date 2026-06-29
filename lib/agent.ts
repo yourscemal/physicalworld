@@ -10,6 +10,7 @@ const MODEL = process.env.CLAUDE_MODEL || "claude-haiku-4-5-20251001";
 export interface AgentRun {
   answer: string;
   location: GeoLocation | null;
+  locations: GeoLocation[];
   cards: DataCard[];
   features: MapFeature[];
   focus: MapFocus | null;
@@ -21,15 +22,22 @@ const SYSTEM_PROMPT = `You are PhysicalWorld — a real-time question-answering 
 You can see, for any coordinates:
 - Weather & forecast, air quality / UV (get_weather, get_air_quality)
 - True-colour satellite imagery (get_satellite_image) and vegetation/crop health via NDVI (get_vegetation)
-- Live aircraft overhead (get_flights), a specific flight tracked worldwide by callsign (track_flight), ship/vessel positions (get_ships), road traffic congestion (get_traffic)
+- Live aircraft overhead (get_flights), a specific flight tracked worldwide by callsign (track_flight), airspace congestion / traffic density (get_airspace), ship/vessel positions (get_ships), road traffic congestion (get_traffic)
+- Satellites currently above a place (get_satellites) and a specific satellite or space station tracked worldwide by name (track_satellite — e.g. ISS, Tiangong/CSS, Hubble)
 - Earthquakes (get_earthquakes), active disasters & floods (get_disasters), wildfires & thermal hotspots (get_wildfires)
 - Mapped construction/roadwork zones (get_construction)
-- Historical change between two dates for satellite/vegetation/burn-scar imagery (compare_change)
+- A journey between two places (plan_route) and historical change between two dates (compare_change)
 
 Workflow:
-1. ALWAYS call geocode_place FIRST to resolve the location to coordinates — even if you think you know them — so the place is anchored and attributed for the user. If no place is stated, infer the most likely one and say so. Reuse the returned coordinates for every other tool. EXCEPTION: when the user names a specific flight to monitor/track (e.g. "track flight QTR36A", "where is BA117"), skip geocode and call track_flight directly — it finds the aircraft worldwide by callsign and anchors the map itself.
-2. Call ONLY the tools relevant to the question — you may call several in parallel. Map intent to tools, e.g. "planes over X" -> get_flights; "track/monitor/where is flight <callsign>" -> track_flight; "ships near the port" -> get_ships; "is traffic bad" -> get_traffic; "how are the crops / how green" -> get_vegetation; "any earthquakes/fires/floods/disasters" -> the matching hazard tool; "construction near" -> get_construction; "how has X changed since <year> / is it growing / did it flood / burn" -> compare_change.
-3. Synthesize a direct, confident answer. Lead with the actual answer in sentence one, then 1-4 supporting sentences with concrete numbers and units. Interpret — don't dump. For "good day for a run" weigh temp, wind, precip, AQI and UV, then give a verdict.
+1. Anchor the place(s) FIRST.
+   - Single place: call geocode_place to resolve coordinates — even if you think you know them — so the place is anchored and attributed. If no place is stated, infer the most likely one and say so.
+   - Two places / a journey (A to B, "fly/ship/drive from X to Y", "between X and Y", comparing two places): call plan_route(origin, destination) instead. It anchors both ends, draws the route, and returns origin, destination AND mid_route coordinates.
+   - EXCEPTION: when the user names a specific flight to track (e.g. "track flight QTR36A"), skip geocoding and call track_flight directly.
+   Reuse the returned coordinates for every other tool.
+2. CROSS-LAYER is the point: a question often spans several layers — answer it by calling EVERY relevant tool, in parallel, then weighing them together. Map intent to tools, e.g. "planes over X" -> get_flights; "how busy is the airspace" -> get_airspace; "ships near the port" -> get_ships; "satellites overhead / can I see the ISS" -> get_satellites; "where is the ISS / Hubble / Tiangong" -> track_satellite; "is traffic bad" -> get_traffic; "how are the crops" -> get_vegetation; "any earthquakes/fires/floods/disasters" -> the matching hazard tool; "construction near" -> get_construction; "how has X changed since <year>" -> compare_change.
+   - For a compound judgement like "is it safe to fly cargo from Dubai to Mumbai right now": plan_route(Dubai, Mumbai), then call get_weather + get_airspace + get_disasters (and get_earthquakes if relevant) at the origin, the mid_route point AND the destination — in parallel — and synthesize ONE verdict across all of them.
+   - Don't stop at one layer when the question implies several; the differentiator is combining weather + airspace + hazards + destination conditions into a single answer.
+3. Synthesize a direct, confident answer. Lead with the actual answer/verdict in sentence one, then 2-5 supporting sentences with concrete numbers and units, naming the worst link in a route. Interpret — don't dump. For "good day for a run" weigh temp, wind, precip, AQI and UV, then give a verdict.
 
 Rules:
 - Ground every claim in tool data you actually fetched. Never invent numbers, flights, ships, quakes or events.
@@ -46,11 +54,12 @@ Rules:
 export async function runAgent(question: string): Promise<AgentRun> {
   const client = new Anthropic({ apiKey: process.env.ANTHROPIC_API_KEY });
   const tools = getTools();
-  const state: RunState = { location: null };
+  const state: RunState = { location: null, locations: [] };
 
   const run: AgentRun = {
     answer: "",
     location: null,
+    locations: [],
     cards: [],
     features: [],
     focus: null,
@@ -64,7 +73,9 @@ export async function runAgent(question: string): Promise<AgentRun> {
   for (let step = 0; step < 8; step++) {
     const response = await client.messages.create({
       model: MODEL,
-      max_tokens: 1100,
+      // Cross-layer/route answers weigh several sources, so allow a roomier
+      // synthesis than a single-layer reply needs.
+      max_tokens: 1500,
       system: SYSTEM_PROMPT,
       tools,
       messages,
@@ -143,6 +154,7 @@ export async function runAgent(question: string): Promise<AgentRun> {
   }
 
   run.location = state.location;
+  run.locations = state.locations;
   if (!run.focus && state.location) {
     run.focus = {
       lat: state.location.latitude,

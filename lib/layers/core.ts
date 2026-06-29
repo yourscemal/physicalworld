@@ -25,15 +25,21 @@ const geocodeLayer: Layer = {
   async execute(input, state) {
     const loc = await geocode(s(input, "query"));
     if (!loc) return { result: { error: "No matching place found." } };
-    state.location = loc;
+    // First place anchors the camera; every place is recorded so cross-location
+    // and route questions ("Dubai to Mumbai") keep all ends on the globe.
+    if (!state.location) state.location = loc;
+    state.locations.push(loc);
+    const idx = state.locations.length - 1;
     return {
       source: "Open-Meteo Geocoding",
       result: { location: loc },
-      focus: { lat: loc.latitude, lon: loc.longitude, label: loc.label },
+      // Only the first place sets focus, so a second geocode doesn't yank the
+      // camera off the pair the user is comparing.
+      focus: idx === 0 ? { lat: loc.latitude, lon: loc.longitude, label: loc.label } : undefined,
       features: [
         {
           type: "point",
-          id: "place",
+          id: `place-${idx}`,
           kind: "place",
           lat: loc.latitude,
           lon: loc.longitude,

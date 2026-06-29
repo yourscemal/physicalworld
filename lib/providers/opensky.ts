@@ -60,8 +60,80 @@ export interface OpenSkyBbox {
   lomax: number;
 }
 
-/** Fetch live aircraft states — globally, or within a bounding box. */
+// --- request coalescing + rate-limit back-off -----------------------------
+//
+// OpenSky bills a daily credit budget and 429s hard once it's spent. The globe
+// polls on a timer AND on every camera move, and get_flights / get_airspace add
+// more — so without coordination we'd burn the quota in minutes. This layer:
+//   • caches each bounding box's result briefly and shares it across all callers
+//     (the ambient layer, the flights tool and the airspace tool reuse one hit);
+//   • dedupes concurrent identical requests into a single in-flight call;
+//   • on a 429, enters a cooldown where it serves the last good data instead of
+//     hammering the API, and stops calling out entirely until it clears.
+
+interface StateCacheEntry {
+  at: number;
+  /** Last successfully fetched value, kept to serve stale during a cooldown. */
+  data?: OpenSkyState[];
+  promise: Promise<OpenSkyState[]>;
+}
+
+const FRESH_MS = 12_000; // reuse a result for ~12s before refetching
+const COOLDOWN_MS = 60_000; // after a 429, stop calling OpenSky for a minute
+
+const stateCache = new Map<string, StateCacheEntry>();
+let cooldownUntil = 0;
+
+/** Group nearby bounding boxes (~0.5°) so small pans reuse one cached result. */
+function bboxKey(b?: OpenSkyBbox): string {
+  if (!b) return "global";
+  const r = (x: number) => Math.round(x * 2) / 2;
+  return `${r(b.lamin)},${r(b.lamax)},${r(b.lomin)},${r(b.lomax)}`;
+}
+
+/**
+ * Fetch live aircraft states — globally, or within a bounding box — with a
+ * short shared cache, in-flight dedup, and 429 back-off. Callers get fresh data
+ * when the budget allows and the last-known data (not an error) during cooldown.
+ */
 export async function fetchOpenSkyStates(bbox?: OpenSkyBbox): Promise<OpenSkyState[]> {
+  const key = bboxKey(bbox);
+  const now = Date.now();
+  const hit = stateCache.get(key);
+
+  // Fresh enough — hand back the cached (or still in-flight) result.
+  if (hit && now - hit.at < FRESH_MS) return hit.promise;
+
+  // Backing off after a 429: don't touch the network. Serve last good data if we
+  // have it, otherwise surface a rate-limit error for callers to handle gracefully.
+  if (now < cooldownUntil) {
+    if (hit?.data) return hit.data;
+    throw new Error("OpenSky 429 (rate-limited; cooling down)");
+  }
+
+  const promise = fetchStatesRaw(bbox)
+    .then((data) => {
+      const entry = stateCache.get(key);
+      if (entry) entry.data = data;
+      return data;
+    })
+    .catch((err) => {
+      if (String((err as Error)?.message ?? "").includes("429")) {
+        cooldownUntil = Date.now() + COOLDOWN_MS;
+        console.warn("[opensky] 429 — backing off OpenSky for 60s");
+      }
+      // Prefer stale-but-real data over a hard failure when we have it.
+      if (hit?.data) return hit.data;
+      stateCache.delete(key); // don't pin a failed fetch
+      throw err;
+    });
+
+  stateCache.set(key, { at: now, data: hit?.data, promise });
+  return promise;
+}
+
+/** Uncached single fetch against the OpenSky states API. */
+async function fetchStatesRaw(bbox?: OpenSkyBbox): Promise<OpenSkyState[]> {
   const token = await getOpenSkyToken();
   const url =
     STATES_URL +
