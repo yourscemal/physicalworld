@@ -171,7 +171,7 @@ function startLivePlanes(
   viewer: Cesium.Viewer,
   onReady: (source: Cesium.CustomDataSource) => void,
   getVisible: () => boolean,
-  getExcluded: () => Set<string>,
+  getExcluded?: () => Set<string>,
 ): () => void {
   const source = new Cesium.CustomDataSource("live-planes");
   viewer.dataSources.add(source);
@@ -208,7 +208,7 @@ function startLivePlanes(
     const startMs = Date.now();
     // Skip aircraft already pinned as a search result (e.g. a tracked flight),
     // so the same plane isn't drawn twice and drifting out of sync.
-    const excluded = getExcluded();
+    const excluded = typeof getExcluded === "function" ? getExcluded() : new Set<string>();
     for (const f of flights) {
       if (excluded.has(f.callsign.toUpperCase())) continue;
       source.entities.add({
