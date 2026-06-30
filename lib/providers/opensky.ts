@@ -53,6 +53,12 @@ export interface OpenSkyState {
   headingDeg: number | null;
 }
 
+/** Error carrying OpenSky's HTTP status and retry-after hint for back-off. */
+interface RateLimitError extends Error {
+  status?: number;
+  retryAfterSeconds?: number;
+}
+
 export interface OpenSkyBbox {
   lamin: number;
   lamax: number;
@@ -78,8 +84,15 @@ interface StateCacheEntry {
   promise: Promise<OpenSkyState[]>;
 }
 
-const FRESH_MS = 12_000; // reuse a result for ~12s before refetching
-const COOLDOWN_MS = 60_000; // after a 429, stop calling OpenSky for a minute
+// OpenSky charges credits by bounding-box area — a whole-globe query (the
+// default zoomed-out view) is the priciest at 4 credits, and the authenticated
+// budget is ~4000/day. At a 30s client cadence that's ~11.5k credits/day for a
+// single open tab, so the budget empties in hours and everything 429s. Sharing
+// each result for ~90s keeps an always-on global view under ~4000/day while the
+// client still feels live (it re-renders from cache between real fetches).
+const FRESH_MS = 90_000; // reuse a result for ~90s before refetching
+const COOLDOWN_MS = 60_000; // fallback back-off when no retry-after is given
+const MAX_COOLDOWN_MS = 6 * 60 * 60_000; // cap an absurd retry-after at 6h
 
 const stateCache = new Map<string, StateCacheEntry>();
 let cooldownUntil = 0;
@@ -118,9 +131,16 @@ export async function fetchOpenSkyStates(bbox?: OpenSkyBbox): Promise<OpenSkySta
       return data;
     })
     .catch((err) => {
-      if (String((err as Error)?.message ?? "").includes("429")) {
-        cooldownUntil = Date.now() + COOLDOWN_MS;
-        console.warn("[opensky] 429 — backing off OpenSky for 60s");
+      const e = err as RateLimitError;
+      if (e?.status === 429 || String(e?.message ?? "").includes("429")) {
+        // Honor OpenSky's retry-after when present — once the daily credit
+        // budget is spent it can be hours, so a flat 60s just hammers a wall.
+        const ms =
+          e?.retryAfterSeconds != null
+            ? Math.min(e.retryAfterSeconds * 1000, MAX_COOLDOWN_MS)
+            : COOLDOWN_MS;
+        cooldownUntil = Date.now() + ms;
+        console.warn(`[opensky] 429 — backing off OpenSky for ${Math.round(ms / 1000)}s`);
       }
       // Prefer stale-but-real data over a hard failure when we have it.
       if (hit?.data) return hit.data;
@@ -154,7 +174,13 @@ async function fetchStatesRaw(bbox?: OpenSkyBbox): Promise<OpenSkyState[]> {
     },
     cache: "no-store",
   });
-  if (!res.ok) throw new Error(`OpenSky ${res.status}`);
+  if (!res.ok) {
+    const err = new Error(`OpenSky ${res.status}`) as RateLimitError;
+    err.status = res.status;
+    const ra = res.headers.get("x-rate-limit-retry-after-seconds");
+    if (ra) err.retryAfterSeconds = Number(ra);
+    throw err;
+  }
 
   const data = (await res.json()) as { states?: (string | number | boolean | null)[][] };
   return (data.states ?? []).map((r) => ({
