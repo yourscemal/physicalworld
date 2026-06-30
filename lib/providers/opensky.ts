@@ -97,6 +97,15 @@ const MAX_COOLDOWN_MS = 6 * 60 * 60_000; // cap an absurd retry-after at 6h
 const stateCache = new Map<string, StateCacheEntry>();
 let cooldownUntil = 0;
 
+/** Most recently fetched states across all cached boxes — a back-off fallback. */
+function freshestCachedData(): OpenSkyState[] | undefined {
+  let best: StateCacheEntry | undefined;
+  for (const entry of stateCache.values()) {
+    if (entry.data && (!best || entry.at > best.at)) best = entry;
+  }
+  return best?.data;
+}
+
 /** Group nearby bounding boxes (~0.5°) so small pans reuse one cached result. */
 function bboxKey(b?: OpenSkyBbox): string {
   if (!b) return "global";
@@ -118,9 +127,12 @@ export async function fetchOpenSkyStates(bbox?: OpenSkyBbox): Promise<OpenSkySta
   if (hit && now - hit.at < FRESH_MS) return hit.promise;
 
   // Backing off after a 429: don't touch the network. Serve last good data if we
-  // have it, otherwise surface a rate-limit error for callers to handle gracefully.
+  // have it — preferring this bbox's own cache, then falling back to the freshest
+  // data from any other box (a wider/global view still covers the area being
+  // looked at) — so a newly-panned view doesn't hard-fail mid-cooldown.
   if (now < cooldownUntil) {
-    if (hit?.data) return hit.data;
+    const stale = hit?.data ?? freshestCachedData();
+    if (stale) return stale;
     throw new Error("OpenSky 429 (rate-limited; cooling down)");
   }
 

@@ -389,6 +389,10 @@ function startLivePlanes(
     let flights: LiveFlight[] = [];
     try {
       const res = await fetch(`/api/flights-live${qs}`);
+      // On a rate-limit/back-off (502) the body is valid JSON with an empty
+      // flights list — keep the planes already on the globe instead of wiping
+      // them, since the next good fetch may be minutes (or hours) away.
+      if (!res.ok) return;
       flights = (await res.json()).flights ?? [];
     } catch {
       return;
